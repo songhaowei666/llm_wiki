@@ -2,7 +2,7 @@ export function Header() {
   return (
     <header className="app-header">
       <div className="header-left">
-        <h1 className="app-title">星辰数智 · 知识库问答</h1>
+        <h1 className="app-title">知识库问答</h1>
         <span className="rag-badge">RAG</span>
       </div>
       <button type="button" className="header-icon-btn" aria-label="设置" title="设置">

@@ -1,4 +1,4 @@
-import type { RagResponse, SearchResponse } from '../types/search'
+import type { RagResponse, SearchResponse, SearchResultItem } from '../types/search'
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL ?? ''
 
@@ -17,7 +17,7 @@ export function fetchSuggestions(): Promise<{ suggestions: string[] }> {
 
 export function searchDocuments(
   query: string,
-  topK = 5,
+  topK = 10,
   useVector = true,
 ): Promise<SearchResponse> {
   return request('/api/search', {
@@ -37,7 +37,7 @@ export function fetchWikiTerms(): Promise<{ terms: string[] }> {
 
 export function ragAnswer(
   query: string,
-  topK = 5,
+  topK = 10,
   useVector = true,
 ): Promise<RagResponse> {
   return request('/api/rag', {
@@ -57,7 +57,7 @@ export interface StreamHandlers {
 export function streamRagAnswer(
   query: string,
   handlers: StreamHandlers,
-  topK = 5,
+  topK = 10,
   useVector = true,
 ): AbortController {
   const ctrl = new AbortController()

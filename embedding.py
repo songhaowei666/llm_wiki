@@ -1,48 +1,24 @@
 # -*- coding: utf-8 -*-
-"""文档与查询的向量嵌入，持久化到 ChromaDB。"""
+"""文档与查询的向量嵌入，持久化到文件。"""
 
 from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 import numpy as np
 from openai import OpenAI
 
 from config import Settings, require_embedding_settings
 
-if TYPE_CHECKING:
-    import chromadb
-
 logger = logging.getLogger(__name__)
 
 BATCH_SIZE = 24
 
-_chroma_client: "chromadb.Client | None" = None
 
-
-def _get_chroma_client(settings: Settings) -> "chromadb.Client":
-    global _chroma_client
-    if _chroma_client is not None:
-        return _chroma_client
-    import chromadb
-    _chroma_client = chromadb.PersistentClient(
-        path=str(settings.embedding_cache_dir / "chroma_db")
-    )
-    return _chroma_client
-
-
-def _collection_name(model: str) -> str:
-    safe = model.replace("/", "_").replace("-", "_").replace(".", "_")
-    return f"docs_{safe}"
-
-
-def embedding_input(customer: str, system: str, doc_type: str, title: str, body_plain: str, max_chars: int) -> str:
-    text = f"{customer} {system} {doc_type}\n{title}\n{body_plain}"
-    if len(text) > max_chars:
-        return text[:max_chars]
-    return text
+def _chunk_vector_index_path(settings: Settings) -> Path:
+    safe = settings.embedding_model.replace("/", "_").replace("-", "_").replace(".", "_")
+    return settings.embedding_cache_dir / f"vector_index_{safe}.npz"
 
 
 def _create_client(settings: Settings) -> OpenAI:
@@ -68,56 +44,48 @@ def embed_query(client: OpenAI, settings: Settings, query: str) -> np.ndarray:
     return vectors[0]
 
 
-def load_or_build_embeddings(
+def load_or_build_chunk_embeddings(
     settings: Settings,
-    doc_ids: list[str],
-    doc_inputs: dict[str, str],
+    chunk_ids: list[str],
+    chunk_inputs: dict[str, str],
     *,
     force: bool = False,
-) -> dict[str, np.ndarray]:
-    """将文档向量存入 ChromaDB；若已存在且 doc_ids 一致则直接读取。"""
-    client = _get_chroma_client(settings)
-    collection = client.get_or_create_collection(
-        name=_collection_name(settings.embedding_model),
-        metadata={"model": settings.embedding_model},
-    )
+) -> dict[str, np.ndarray] | None:
+    """将 chunk 向量持久化到 .npz 文件；若已存在且 chunk_ids 一致则直接读取。"""
+    path = _chunk_vector_index_path(settings)
+    path.parent.mkdir(parents=True, exist_ok=True)
 
-    existing_ids = set(collection.get()["ids"]) if collection.count() > 0 else set()
-    doc_ids_set = set(doc_ids)
+    chunk_ids_set = set(chunk_ids)
 
-    if not force and existing_ids == doc_ids_set:
-        logger.info("ChromaDB 向量已存在，直接加载 %d 条", len(doc_ids))
-        result: dict[str, np.ndarray] = {}
-        for doc_id in doc_ids:
-            res = collection.get(ids=[doc_id], include=["embeddings"])
-            vec = res["embeddings"][0]
-            result[doc_id] = np.array(vec, dtype=np.float32)
-        return result
+    if not force and path.exists():
+        try:
+            data = np.load(path, allow_pickle=False)
+            stored_model = str(data["model"])
+            stored_ids = list(data["chunk_ids"])
+            if stored_model == settings.embedding_model and set(stored_ids) == chunk_ids_set:
+                logger.info("向量索引已从 %s 加载，共 %d 个 chunk", path, len(chunk_ids))
+                embeddings = data["embeddings"]
+                return {chunk_id: embeddings[i] for i, chunk_id in enumerate(stored_ids)}
+            logger.info("向量索引模型或 chunk 集合不一致，需要重建")
+        except Exception as exc:
+            logger.warning("加载向量索引失败: %s，将重建", exc)
 
-    # 需要重新生成
+    if not settings.openai_api_key or not settings.openai_base_url:
+        return None
+
     openai_client = _create_client(settings)
-    texts = [doc_inputs[d] for d in doc_ids]
-    logger.info("调用嵌入 API，共 %d 篇文档", len(texts))
+    texts = [chunk_inputs[c] for c in chunk_ids]
+    logger.info("调用嵌入 API，共 %d 个 chunk", len(texts))
     matrix = embed_texts(openai_client, settings, texts)
 
-    # 清空旧数据
-    if existing_ids:
-        collection.delete(ids=list(existing_ids))
-
-    # 批量写入 ChromaDB
-    batch_size = 100
-    for i in range(0, len(doc_ids), batch_size):
-        batch_ids = doc_ids[i : i + batch_size]
-        batch_embeddings = matrix[i : i + batch_size].tolist()
-        batch_documents = [doc_inputs[d] for d in batch_ids]
-        collection.add(
-            ids=batch_ids,
-            embeddings=batch_embeddings,
-            documents=batch_documents,
-        )
-
-    logger.info("ChromaDB 向量已写入 %d 条", len(doc_ids))
-    return {doc_id: matrix[i] for i, doc_id in enumerate(doc_ids)}
+    np.savez_compressed(
+        path,
+        chunk_ids=np.array(chunk_ids),
+        embeddings=np.array(matrix, dtype=np.float32),
+        model=settings.embedding_model,
+    )
+    logger.info("向量索引已保存到 %s，共 %d 个 chunk", path, len(chunk_ids))
+    return {chunk_id: matrix[i] for i, chunk_id in enumerate(chunk_ids)}
 
 
 def cosine_scores(

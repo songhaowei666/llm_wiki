@@ -224,6 +224,29 @@ body {
   color: var(--tag-green);
 }
 
+.tag-divider {
+  width: 1px;
+  height: 1rem;
+  background: var(--border);
+  margin: 0 0.25rem;
+  align-self: center;
+}
+
+.tag-keyword {
+  background: rgba(59, 130, 246, 0.18);
+  color: #93c5fd;
+}
+
+.tag-entity {
+  background: rgba(139, 92, 246, 0.18);
+  color: #c4b5fd;
+}
+
+.tag-vector {
+  background: rgba(236, 72, 153, 0.18);
+  color: #f9a8d4;
+}
+
 .result-title {
   display: block;
   width: 100%;
@@ -240,6 +263,20 @@ body {
 
 .result-title:hover {
   text-decoration: underline;
+}
+
+.result-chunk-index {
+  color: var(--text-muted);
+  font-weight: 400;
+  font-size: 0.85rem;
+  margin-left: 0.5rem;
+}
+
+.result-doc-level {
+  color: var(--accent-blue);
+  font-weight: 400;
+  font-size: 0.85rem;
+  margin-left: 0.5rem;
 }
 
 .result-preview,

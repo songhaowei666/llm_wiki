@@ -8,6 +8,25 @@ interface ResultCardProps {
   knownTerms: Set<string>
 }
 
+interface MatchMethodTag {
+  key: string
+  label: string
+  className: string
+}
+
+function getMatchMethodTags(matchReasons: string[]): MatchMethodTag[] {
+  const tags: MatchMethodTag[] = []
+  const hasKeyword = matchReasons.some((r) => r.startsWith('keyword:'))
+  const hasVector = matchReasons.some((r) => r.startsWith('vector:'))
+  const hasEntity = matchReasons.some((r) => r.startsWith('graph:'))
+
+  if (hasKeyword) tags.push({ key: 'keyword', label: '关键词', className: 'tag-keyword' })
+  if (hasEntity) tags.push({ key: 'entity', label: '实体', className: 'tag-entity' })
+  if (hasVector) tags.push({ key: 'vector', label: '向量', className: 'tag-vector' })
+
+  return tags
+}
+
 export function ResultCard({ item, knownTerms }: ResultCardProps) {
   const [expanded, setExpanded] = useState(false)
   const [fullContent, setFullContent] = useState<string | null>(null)
@@ -33,6 +52,7 @@ export function ResultCard({ item, knownTerms }: ResultCardProps) {
   }
 
   const previewText = item.content_preview || item.snippet
+  const methodTags = getMatchMethodTags(item.match_reasons)
 
   return (
     <article className="result-card">
@@ -41,9 +61,20 @@ export function ResultCard({ item, knownTerms }: ResultCardProps) {
         <span className="tag tag-doctype">{item.doc_type}</span>
         <span className="tag tag-date">{item.date}</span>
         <span className="tag tag-score">相似度 {item.similarity_percent}%</span>
+        {methodTags.length > 0 && <span className="tag-divider" />}
+        {methodTags.map((tag) => (
+          <span key={tag.key} className={`tag ${tag.className}`}>
+            {tag.label}
+          </span>
+        ))}
       </div>
       <button type="button" className="result-title" onClick={toggleExpand}>
         {item.doc_id}
+        {item.chunk_index >= 0 ? (
+          <span className="result-chunk-index"> (块 #{item.chunk_index})</span>
+        ) : (
+          <span className="result-doc-level"> (文档)</span>
+        )}
       </button>
       <div className="result-preview">
         <WikiHighlight text={previewText} knownTerms={knownTerms} />

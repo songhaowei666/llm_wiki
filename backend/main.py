@@ -88,6 +88,8 @@ def search_api(body: SearchRequest) -> SearchResponse:
     results = [
         SearchResultItem(
             doc_id=h.doc_id,
+            chunk_id=h.chunk_id,
+            chunk_index=h.chunk_index,
             path=h.path,
             title=h.title,
             customer=h.customer,
@@ -159,6 +161,8 @@ def rag_api(body: RagRequest) -> RagResponse:
     results = [
         SearchResultItem(
             doc_id=h.doc_id,
+            chunk_id=h.chunk_id,
+            chunk_index=h.chunk_index,
             path=h.path,
             title=h.title,
             customer=h.customer,
@@ -221,6 +225,8 @@ def rag_stream(body: RagRequest):
         results = [
             SearchResultItem(
                 doc_id=h.doc_id,
+                chunk_id=h.chunk_id,
+                chunk_index=h.chunk_index,
                 path=h.path,
                 title=h.title,
                 customer=h.customer,
@@ -249,6 +255,7 @@ def rag_stream(body: RagRequest):
         # 2. 流式调用 LLM
         settings = load_settings()
         client = OpenAI(api_key=settings.chat_api_key, base_url=settings.chat_base_url)
+        yielded_delta = False
         try:
             stream = client.chat.completions.create(
                 model=settings.chat_model,
@@ -264,9 +271,13 @@ def rag_stream(body: RagRequest):
                     continue
                 delta = chunk.choices[0].delta.content
                 if delta:
+                    yielded_delta = True
                     yield _sse_event({"type": "delta", "text": delta})
         except Exception as exc:
             yield _sse_event({"type": "error", "text": f"[LLM 调用失败] {exc}"})
+
+        if not yielded_delta:
+            yield _sse_event({"type": "error", "text": "[LLM 未返回内容] 请检查模型 API 余额或 CHAT_MODEL/CHAT_BASE_URL/CHAT_API_KEY 配置。"})
 
         yield _sse_event({"type": "done"})
 

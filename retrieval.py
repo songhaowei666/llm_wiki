@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import logging
 import math
+import pickle
 import re
+from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -18,8 +20,7 @@ from config import Settings, load_settings
 from embedding import (
     cosine_scores,
     embed_query,
-    embedding_input,
-    load_or_build_embeddings,
+    load_or_build_chunk_embeddings,
 )
 
 jieba.setLogLevel(logging.WARNING)
@@ -31,6 +32,15 @@ WIKI_CONCEPT_DIR = PROJECT_ROOT / "Wiki" / "concept"
 WIKI_ENTITY_DIR = PROJECT_ROOT / "Wiki" / "entity"
 
 PREVIEW_MAX_LEN = 1200
+
+CHUNK_SIZE = 500
+CHUNK_OVERLAP = 50
+
+# 实体/图谱通道分数 boost，使实体命中的文档在合并排序时更有竞争力
+ENTITY_SCORE_BOOST = 1.5
+
+# 单次查询中实体/图谱通道最多进入合并列表的文档数，防止宽泛实体词霸屏
+ENTITY_MAX_RESULTS = 5
 
 WIKILINK_PATTERN = re.compile(
     r"\[\[([^\]|#]+)(?:\|[^\]]+)?(?:#[^\]]+)?\]\]"
@@ -65,8 +75,18 @@ class WikiTerm:
 
 
 @dataclass
+class DocumentChunk:
+    chunk_id: str
+    doc_id: str
+    index: int
+    text: str
+
+
+@dataclass
 class SearchResult:
     doc_id: str
+    chunk_id: str
+    chunk_index: int
     path: str
     title: str
     score: float
@@ -94,9 +114,10 @@ class IndexState:
     documents: dict[str, RawDocument] = field(default_factory=dict)
     wiki_terms: dict[str, WikiTerm] = field(default_factory=dict)
     inverted_wikilink: dict[str, set[str]] = field(default_factory=dict)
-    bm25: BM25Okapi | None = None
-    doc_ids_ordered: list[str] = field(default_factory=list)
-    doc_embeddings: dict[str, np.ndarray] = field(default_factory=dict)
+    chunks: dict[str, DocumentChunk] = field(default_factory=dict)
+    chunk_ids_ordered: list[str] = field(default_factory=list)
+    chunk_bm25: BM25Okapi | None = None
+    chunk_embeddings: dict[str, np.ndarray] = field(default_factory=dict)
     embedding_model: str | None = None
     settings: Settings | None = None
 
@@ -104,12 +125,6 @@ class IndexState:
 _index: IndexState | None = None
 _jieba_dict_loaded = False
 _openai_client = None
-
-
-def _get_weights(settings: Settings | None) -> tuple[float, float, float]:
-    if settings is None:
-        settings = load_settings()
-    return settings.weight_bm25, settings.weight_graph, settings.weight_vector
 
 
 def _ensure_jieba_dict(state: IndexState) -> None:
@@ -129,6 +144,26 @@ def tokenize(text: str) -> list[str]:
     if not text:
         return []
     return [t.strip() for t in jieba.cut(text) if t.strip()]
+
+
+def chunk_text(text: str, chunk_size: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP) -> list[str]:
+    """按固定长度对文本切块，相邻块有重叠。"""
+    if not text:
+        return []
+    chunks: list[str] = []
+    start = 0
+    text_len = len(text)
+    while start < text_len:
+        end = min(start + chunk_size, text_len)
+        chunks.append(text[start:end])
+        if end == text_len:
+            break
+        start = end - overlap
+        if start < 0:
+            start = 0
+        if start <= 0 and end >= text_len:
+            break
+    return chunks
 
 
 def parse_doc_id(doc_id: str) -> tuple[str, str, str, str] | None:
@@ -252,6 +287,94 @@ def list_wiki_term_names() -> set[str]:
     return set(_index.wiki_terms.keys())
 
 
+def _keyword_index_path(settings: Settings) -> Path:
+    return settings.embedding_cache_dir / "keyword_index.pkl"
+
+
+def _vector_index_path(settings: Settings) -> Path:
+    safe = settings.embedding_model.replace("/", "_").replace("-", "_").replace(".", "_")
+    return settings.embedding_cache_dir / f"vector_index_{safe}.npz"
+
+
+def _save_keyword_index(
+    settings: Settings,
+    chunk_ids_ordered: list[str],
+    chunks: dict[str, DocumentChunk],
+    corpus: list[list[str]],
+) -> None:
+    path = _keyword_index_path(settings)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = {
+        "chunk_ids_ordered": chunk_ids_ordered,
+        "chunks": [
+            {
+                "chunk_id": c.chunk_id,
+                "doc_id": c.doc_id,
+                "index": c.index,
+                "text": c.text,
+            }
+            for c in chunks.values()
+        ],
+        "corpus": corpus,
+    }
+    with open(path, "wb") as f:
+        pickle.dump(data, f)
+    logger.info("关键词索引已保存到 %s", path)
+
+
+def _load_keyword_index(
+    settings: Settings,
+    expected_chunk_ids: set[str],
+) -> tuple[list[str], dict[str, DocumentChunk], list[list[str]], BM25Okapi] | None:
+    path = _keyword_index_path(settings)
+    if not path.exists():
+        return None
+    try:
+        with open(path, "rb") as f:
+            data = pickle.load(f)
+        loaded_chunk_ids = set(data["chunk_ids_ordered"])
+        if loaded_chunk_ids != expected_chunk_ids:
+            logger.info("关键词索引 chunk 集合不一致，需要重建")
+            return None
+        chunk_ids_ordered = data["chunk_ids_ordered"]
+        chunks = {
+            c["chunk_id"]: DocumentChunk(
+                chunk_id=c["chunk_id"],
+                doc_id=c["doc_id"],
+                index=c["index"],
+                text=c["text"],
+            )
+            for c in data["chunks"]
+        }
+        corpus = data["corpus"]
+        bm25 = BM25Okapi(corpus) if corpus else None
+        logger.info("关键词索引已从 %s 加载，共 %d 个 chunk", path, len(chunk_ids_ordered))
+        return chunk_ids_ordered, chunks, corpus, bm25
+    except Exception as exc:
+        logger.warning("加载关键词索引失败: %s，将重建", exc)
+        return None
+
+
+def _build_chunks(state: IndexState) -> tuple[list[str], dict[str, DocumentChunk], list[list[str]]]:
+    """为所有文档构建 chunk，返回 (chunk_ids_ordered, chunks, corpus)。"""
+    chunk_ids_ordered: list[str] = []
+    chunks: dict[str, DocumentChunk] = {}
+    corpus: list[list[str]] = []
+    for doc_id in sorted(state.documents.keys()):
+        doc = state.documents[doc_id]
+        doc_text = "\n".join(
+            [doc.title, doc.body_plain, doc.customer, doc.system, doc.doc_type]
+        )
+        texts = chunk_text(doc_text, CHUNK_SIZE, CHUNK_OVERLAP)
+        for idx, text in enumerate(texts):
+            chunk_id = f"{doc_id}#chunk_{idx}"
+            chunk = DocumentChunk(chunk_id=chunk_id, doc_id=doc_id, index=idx, text=text)
+            chunk_ids_ordered.append(chunk_id)
+            chunks[chunk_id] = chunk
+            corpus.append(tokenize(text))
+    return chunk_ids_ordered, chunks, corpus
+
+
 def build_index(
     *,
     force: bool = False,
@@ -294,36 +417,32 @@ def build_index(
 
     _ensure_jieba_dict(state)
 
-    corpus: list[list[str]] = []
-    state.doc_ids_ordered = list(state.documents.keys())
-    for doc_id in state.doc_ids_ordered:
-        doc = state.documents[doc_id]
-        combined = " ".join(
-            [doc.title, doc.body_plain, doc.customer, doc.system, doc.doc_type]
-        )
-        corpus.append(tokenize(combined))
+    # 先基于当前文档生成 chunk 集合（轻量，仅文本拆分）
+    chunk_ids_ordered, chunks, corpus = _build_chunks(state)
+    expected_chunk_ids = set(chunk_ids_ordered)
 
-    state.bm25 = BM25Okapi(corpus) if corpus else None
+    # 尝试加载已持久化的关键词索引
+    keyword_loaded = None if force else _load_keyword_index(settings, expected_chunk_ids)
+    if keyword_loaded is not None:
+        state.chunk_ids_ordered, state.chunks, _, state.chunk_bm25 = keyword_loaded
+    else:
+        state.chunk_ids_ordered = chunk_ids_ordered
+        state.chunks = chunks
+        state.chunk_bm25 = BM25Okapi(corpus) if corpus else None
+        _save_keyword_index(settings, state.chunk_ids_ordered, state.chunks, corpus)
 
+    # 构建块级向量索引（优先从文件加载，否则重建并持久化）
     if build_embeddings and settings.openai_api_key and settings.openai_base_url:
-        doc_inputs = {
-            d: embedding_input(
-                state.documents[d].customer,
-                state.documents[d].system,
-                state.documents[d].doc_type,
-                state.documents[d].title,
-                state.documents[d].body_plain,
-                settings.max_embedding_chars,
-            )
-            for d in state.doc_ids_ordered
-        }
-        state.doc_embeddings = load_or_build_embeddings(
+        chunk_inputs = {cid: chunks[cid].text for cid in chunk_ids_ordered}
+        vector_loaded = load_or_build_chunk_embeddings(
             settings,
-            state.doc_ids_ordered,
-            doc_inputs,
+            chunk_ids_ordered,
+            chunk_inputs,
             force=force,
         )
-        state.embedding_model = settings.embedding_model
+        if vector_loaded is not None:
+            state.chunk_embeddings = vector_loaded
+            state.embedding_model = settings.embedding_model
     elif build_embeddings:
         logger.warning("未配置 OPENAI_API_KEY/BASE_URL，跳过向量索引")
 
@@ -338,12 +457,13 @@ def get_index_stats() -> dict:
     entity_count = sum(1 for t in _index.wiki_terms.values() if t.kind == "entity")
     return {
         "document_count": len(_index.documents),
+        "chunk_count": len(_index.chunks),
         "concept_count": concept_count,
         "entity_count": entity_count,
         "wikilink_term_count": len(_index.inverted_wikilink),
         "embedding_model": _index.embedding_model,
-        "embeddings_count": len(_index.doc_embeddings),
-        "embeddings_cached": len(_index.doc_embeddings) > 0,
+        "embeddings_count": len(_index.chunk_embeddings),
+        "embeddings_cached": len(_index.chunk_embeddings) > 0,
     }
 
 
@@ -425,9 +545,9 @@ def extract_keywords(raw: str, tokens: list[str]) -> list[str]:
     # 3. 整句中可能存在的未分词专有名词（仅对连续中文做 3-6 字滑动窗口，
     #    且只保留在文档语料中出现过的词，避免无意义组合）
     assert _index is not None
-    if _index.bm25 is not None:
+    if _index.chunk_bm25 is not None:
         # 从 BM25 的 idf 词典中提取高频词作为候选
-        vocab = set(_index.bm25.idf.keys()) if hasattr(_index.bm25, 'idf') else set()
+        vocab = set(_index.chunk_bm25.idf.keys()) if hasattr(_index.chunk_bm25, 'idf') else set()
     else:
         vocab = set()
 
@@ -483,30 +603,30 @@ def _score_graph(doc: RawDocument, ctx: QueryContext) -> tuple[float, list[str]]
 
 
 def _compute_bm25_normalized(ctx: QueryContext) -> dict[str, float]:
+    """基于 chunk 级 BM25 打分，返回 chunk_id -> score。"""
     assert _index is not None
-    if _index.bm25 is None or not _index.doc_ids_ordered:
+    if _index.chunk_bm25 is None or not _index.chunk_ids_ordered:
         return {}
 
-    # 使用提取的关键词进行 BM25 检索，而非原始整句
     query_tokens = ctx.keywords if ctx.keywords else tokenize(ctx.raw)
     if not query_tokens:
         return {}
 
-    scores = _index.bm25.get_scores(query_tokens)
+    scores = _index.chunk_bm25.get_scores(query_tokens)
     if len(scores) == 0:
         return {}
 
     min_s = float(min(scores))
     max_s = float(max(scores))
     result: dict[str, float] = {}
-    for idx, doc_id in enumerate(_index.doc_ids_ordered):
+    for idx, chunk_id in enumerate(_index.chunk_ids_ordered):
         raw = float(scores[idx])
         if max_s > min_s:
             norm = (raw - min_s) / (max_s - min_s)
         else:
             norm = 0.0
         if norm > 0:
-            result[doc_id] = norm
+            result[chunk_id] = norm
     return result
 
 
@@ -514,8 +634,9 @@ def _compute_vector_normalized(
     ctx: QueryContext,
     settings: Settings,
 ) -> dict[str, float]:
+    """基于 chunk 级向量打分，返回 chunk_id -> score。"""
     assert _index is not None
-    if not _index.doc_embeddings:
+    if not _index.chunk_embeddings:
         return {}
 
     global _openai_client
@@ -524,28 +645,31 @@ def _compute_vector_normalized(
     if _openai_client is None:
         _openai_client = _create_client(settings)
 
-    # 使用关键词拼接作为向量查询输入，过滤掉停用词和虚词
     vector_query = " ".join(ctx.keywords) if ctx.keywords else ctx.raw
-    query_vec = embed_query(_openai_client, settings, vector_query)
-    return cosine_scores(query_vec, _index.doc_embeddings, _index.doc_ids_ordered)
+    try:
+        query_vec = embed_query(_openai_client, settings, vector_query)
+    except Exception as exc:
+        logger.warning("向量查询 embedding 失败，已降级为仅关键词+实体检索: %s", exc)
+        return {}
+    return cosine_scores(query_vec, _index.chunk_embeddings, _index.chunk_ids_ordered)
 
 
-def _content_preview(doc: RawDocument, snippet: str) -> str:
-    if doc.raw_content:
-        preview = doc.raw_content[:PREVIEW_MAX_LEN]
-        if len(doc.raw_content) > PREVIEW_MAX_LEN:
-            preview += "..."
-        return preview
-    return snippet
+def _content_preview(chunk: DocumentChunk, snippet: str) -> str:
+    text = chunk.text
+    if len(text) > PREVIEW_MAX_LEN:
+        return text[:PREVIEW_MAX_LEN] + "..."
+    return text
 
 
 def _make_snippet(
+    chunk: DocumentChunk,
     doc: RawDocument,
     ctx: QueryContext,
     graph_reasons: list[str],
     has_keyword: bool,
 ) -> str:
-    body = doc.body_plain
+    """基于 chunk 文本生成摘要，必要时回退到文档级 wikilink 定位。"""
+    body = chunk.text
     max_len = 200
 
     if has_keyword:
@@ -573,7 +697,6 @@ def _make_snippet(
                 segment = re.sub(r"\s+", " ", segment).strip()
                 return segment[:max_len]
 
-    # 优先用关键词定位摘要
     for kw in ctx.keywords:
         pos = body.find(kw)
         if pos >= 0:
@@ -586,8 +709,141 @@ def _make_snippet(
                 snippet = snippet + "..."
             return snippet[:max_len]
 
-    combined = (doc.title + " " + body)[:max_len]
-    return combined.strip()
+    return body[:max_len].strip()
+
+
+def _search_keyword_results(
+    ctx: QueryContext,
+    bm25_norm: dict[str, float],
+    top_k: int,
+) -> list[SearchResult]:
+    """关键词通道：基于 chunk 级 BM25 取 top_k。"""
+    assert _index is not None
+    sorted_chunks = sorted(bm25_norm.items(), key=lambda x: x[1], reverse=True)[:top_k]
+    results: list[SearchResult] = []
+    for chunk_id, score in sorted_chunks:
+        if score <= 0:
+            continue
+        chunk = _index.chunks.get(chunk_id)
+        if chunk is None:
+            continue
+        doc = _index.documents.get(chunk.doc_id)
+        if doc is None:
+            continue
+        snippet = _make_snippet(chunk, doc, ctx, [], True)
+        results.append(
+            SearchResult(
+                doc_id=chunk.doc_id,
+                chunk_id=chunk_id,
+                chunk_index=chunk.index,
+                path=doc.path,
+                title=doc.title,
+                score=score,
+                snippet=snippet,
+                match_reasons=["keyword:bm25"],
+                customer=doc.customer,
+                system=doc.system,
+                doc_type=doc.doc_type,
+                date=doc.date,
+                similarity_percent=min(100.0, round(score * 100, 1)),
+                content_preview=_content_preview(chunk, snippet),
+            )
+        )
+    return results
+
+
+def _search_vector_results(
+    ctx: QueryContext,
+    vector_norm: dict[str, float],
+    top_k: int,
+) -> list[SearchResult]:
+    """向量通道：基于 chunk 级向量相似度取 top_k。"""
+    assert _index is not None
+    sorted_chunks = sorted(vector_norm.items(), key=lambda x: x[1], reverse=True)[:top_k]
+    results: list[SearchResult] = []
+    for chunk_id, score in sorted_chunks:
+        if score <= 0:
+            continue
+        chunk = _index.chunks.get(chunk_id)
+        if chunk is None:
+            continue
+        doc = _index.documents.get(chunk.doc_id)
+        if doc is None:
+            continue
+        snippet = _make_snippet(chunk, doc, ctx, [], False)
+        results.append(
+            SearchResult(
+                doc_id=chunk.doc_id,
+                chunk_id=chunk_id,
+                chunk_index=chunk.index,
+                path=doc.path,
+                title=doc.title,
+                score=score,
+                snippet=snippet,
+                match_reasons=["vector:cosine"],
+                customer=doc.customer,
+                system=doc.system,
+                doc_type=doc.doc_type,
+                date=doc.date,
+                similarity_percent=min(100.0, round(score * 100, 1)),
+                content_preview=_content_preview(chunk, snippet),
+            )
+        )
+    return results
+
+
+def _search_entity_results(
+    ctx: QueryContext,
+    doc_graph_scores: dict[str, tuple[float, list[str]]],
+    top_k: int,
+) -> list[SearchResult]:
+    """实体/图谱通道：基于文档级 Wiki 链接命中取 top_k，返回整篇原始文档。"""
+    assert _index is not None
+    nonzero = [(doc_id, score, reasons) for doc_id, (score, reasons) in doc_graph_scores.items() if score > 0]
+    if not nonzero:
+        return []
+
+    # 以 0 为最小值做 min-max 归一化：避免所有非零 raw score 相等时被压成 0
+    max_score = max(score for score, _ in doc_graph_scores.values())
+    min_score = 0.0
+
+    sorted_docs = sorted(nonzero, key=lambda x: x[1], reverse=True)[:top_k]
+
+    results: list[SearchResult] = []
+    for doc_id, raw_score, graph_reasons in sorted_docs:
+        doc = _index.documents.get(doc_id)
+        if doc is None:
+            continue
+
+        if max_score > min_score:
+            score = min(1.0, (raw_score - min_score) / (max_score - min_score) * ENTITY_SCORE_BOOST)
+        else:
+            score = 0.0
+
+        raw = doc.raw_content
+        preview = raw
+        if len(preview) > PREVIEW_MAX_LEN:
+            preview = preview[:PREVIEW_MAX_LEN] + "..."
+
+        results.append(
+            SearchResult(
+                doc_id=doc_id,
+                chunk_id=doc_id,
+                chunk_index=-1,
+                path=doc.path,
+                title=doc.title,
+                score=score,
+                snippet=raw[:200],
+                match_reasons=list(dict.fromkeys(graph_reasons)),
+                customer=doc.customer,
+                system=doc.system,
+                doc_type=doc.doc_type,
+                date=doc.date,
+                similarity_percent=min(100.0, round(score * 100, 1)),
+                content_preview=preview,
+            )
+        )
+    return results
 
 
 def search(
@@ -610,7 +866,6 @@ def search(
     assert _index is not None
 
     settings = _index.settings or load_settings()
-    w_bm25, w_graph, w_vector = _get_weights(settings)
 
     ctx = prepare_query(raw_q)
     if ctx is None:
@@ -618,66 +873,30 @@ def search(
 
     bm25_norm = _compute_bm25_normalized(ctx)
     vector_norm: dict[str, float] = {}
-    if use_vector and _index.doc_embeddings:
+    if use_vector and _index.chunk_embeddings:
         vector_norm = _compute_vector_normalized(ctx, settings)
 
-    results: list[SearchResult] = []
+    # 预计算每篇文档的图谱得分
+    doc_graph_scores: dict[str, tuple[float, list[str]]] = {
+        doc_id: _score_graph(doc, ctx)
+        for doc_id, doc in _index.documents.items()
+    }
 
-    for doc_id, doc in _index.documents.items():
-        score_graph, graph_reasons = _score_graph(doc, ctx)
-        score_bm25 = bm25_norm.get(doc_id, 0.0)
-        score_vector = vector_norm.get(doc_id, 0.0)
+    # 三种检索方式分别取 top_k，再合并排序
+    keyword_results = _search_keyword_results(ctx, bm25_norm, top_k)
+    vector_results = _search_vector_results(ctx, vector_norm, top_k)
+    entity_results = _search_entity_results(ctx, doc_graph_scores, min(top_k, ENTITY_MAX_RESULTS))
 
-        final_score = (
-            w_bm25 * score_bm25
-            + w_graph * score_graph
-            + w_vector * score_vector
-        )
+    # 合并去重：同一 chunk/doc 在多个通道中出现时，谁分高算谁命中，只保留高分通道的命中原因
+    merged: dict[str, SearchResult] = {}
+    for r in keyword_results + vector_results + entity_results:
+        existing = merged.get(r.chunk_id)
+        if existing is None or r.score > existing.score:
+            merged[r.chunk_id] = r
 
-        if final_score <= 0:
-            continue
-
-        reasons: list[str] = []
-        if score_bm25 > 0:
-            reasons.append("keyword:bm25")
-        reasons.extend(graph_reasons)
-        if score_vector > 0:
-            reasons.append("vector:cosine")
-        reasons = list(dict.fromkeys(reasons))
-
-        has_keyword = score_bm25 > 0
-        snippet = _make_snippet(doc, ctx, graph_reasons, has_keyword)
-
-        results.append(
-            SearchResult(
-                doc_id=doc_id,
-                path=doc.path,
-                title=doc.title,
-                score=final_score,
-                snippet=snippet,
-                match_reasons=reasons,
-                customer=doc.customer,
-                system=doc.system,
-                doc_type=doc.doc_type,
-                date=doc.date,
-                similarity_percent=round(final_score * 100, 1),
-                content_preview=_content_preview(doc, snippet),
-            )
-        )
-
-    vector_min = settings.vector_min_score
-    if not ctx.wiki_terms and not ctx.orphan_tokens:
-        results = [
-            r
-            for r in results
-            if any(reason.startswith("graph:") for reason in r.match_reasons)
-            or (
-                "vector:cosine" in r.match_reasons
-                and r.score >= vector_min
-            )
-        ]
-
-    results.sort(key=lambda r: r.score, reverse=True)
+    results = list(merged.values())
+    # 排序：分数高的在前；同分情况下文档级（实体）结果优先于 chunk 级
+    results.sort(key=lambda r: (-r.score, 0 if r.chunk_index == -1 else 1))
     filtered = [r for r in results if r.score >= min_score]
     return filtered[:top_k]
 
@@ -695,5 +914,6 @@ if __name__ == "__main__":
         print(f"\n=== 查询: {q} ===")
         hits = search(q, top_k=3, use_vector=False)
         for h in hits:
-            print(f"  {h.similarity_percent}%  {h.doc_id}")
+            level = "文档" if h.chunk_index == -1 else f"块#{h.chunk_index}"
+            print(f"  {h.similarity_percent}%  {h.doc_id}  [{level}]")
             print(f"    reasons: {h.match_reasons}")

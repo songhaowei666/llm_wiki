@@ -14,7 +14,7 @@ function App() {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [searched, setSearched] = useState(false)
-  const [rag, setRag] = useState<RagResponse | null>(null)
+  const [, setRag] = useState<RagResponse | null>(null)
   const [showPrompt, setShowPrompt] = useState(false)
   const [answerText, setAnswerText] = useState('')
   const [answerLoading, setAnswerLoading] = useState(false)
@@ -57,7 +57,7 @@ function App() {
 
     try {
       // 先快速展示检索结果
-      const searchRes = await searchDocuments(text, 5, true)
+      const searchRes = await searchDocuments(text, 10, true)
       setResults(searchRes.results)
       setLoading(false)
 
@@ -86,7 +86,7 @@ function App() {
             streamCtrlRef.current = null
           },
         },
-        5,
+        10,
         true,
       )
       streamCtrlRef.current = ctrl

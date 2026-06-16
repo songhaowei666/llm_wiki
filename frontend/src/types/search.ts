@@ -1,5 +1,7 @@
 export interface SearchResultItem {
   doc_id: string
+  chunk_id: string
+  chunk_index: number
   path: string
   title: string
   customer: string

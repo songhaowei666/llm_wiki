@@ -6,13 +6,15 @@ from pydantic import BaseModel, Field
 
 class SearchRequest(BaseModel):
     query: str = Field(..., min_length=1)
-    top_k: int = Field(default=5, ge=1, le=50)
+    top_k: int = Field(default=10, ge=1, le=50)
     use_vector: bool = True
     min_score: float = Field(default=0.0, ge=0.0, le=1.0)
 
 
 class SearchResultItem(BaseModel):
     doc_id: str
+    chunk_id: str = ""
+    chunk_index: int = 0
     path: str
     title: str
     customer: str
@@ -50,7 +52,7 @@ class DocumentResponse(BaseModel):
 
 class RagRequest(BaseModel):
     query: str = Field(..., min_length=1)
-    top_k: int = Field(default=5, ge=1, le=50)
+    top_k: int = Field(default=10, ge=1, le=50)
     use_vector: bool = True
 
 
